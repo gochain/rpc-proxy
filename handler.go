@@ -517,7 +517,9 @@ func (l *latestBlock) update() (chan struct{}, uint64, error) {
 
 	l.mu.Lock()
 	l.client = client
-	l.num = latest
+	if err == nil {
+		l.num = latest
+	}
 	l.err = err
 	l.at = &now
 	l.next = nil

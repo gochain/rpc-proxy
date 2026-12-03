@@ -26,6 +26,7 @@ type limiters struct {
 	sync.RWMutex
 
 	cleanupOnce sync.Once
+	stopOnce    sync.Once
 	stopCh      chan struct{}
 }
 
@@ -48,13 +49,11 @@ func (ls *limiters) startCleanup() {
 }
 
 func (ls *limiters) stopCleanup() {
-	if ls.stopCh != nil {
-		select {
-		case <-ls.stopCh:
-		default:
+	ls.stopOnce.Do(func() {
+		if ls.stopCh != nil {
 			close(ls.stopCh)
 		}
-	}
+	})
 }
 
 func (ls *limiters) evictStale(cutoff time.Time) {

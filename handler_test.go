@@ -254,3 +254,45 @@ func TestRoundTrip_BodyLimitAndCaching(t *testing.T) {
 		t.Fatalf("expected 413 for oversized body, got %d", recHuge.Code)
 	}
 }
+
+func TestCachePolicyAndCloseReasonTruncation(t *testing.T) {
+	// Near-MaxUint64 block number must NOT overflow into long 5-minute TTL.
+	_, ttl := cachePolicy(ModifiedRequest{
+		Path:   "eth_getBlockByNumber",
+		Params: []json.RawMessage{json.RawMessage(`"0xffffffffffffffff"`), json.RawMessage(`false`)},
+	}, 1000)
+	if ttl != 3*time.Second {
+		t.Fatalf("expected 3s TTL for huge block number, got %v", ttl)
+	}
+
+	// Finalized block (< latest - 16) gets 5m TTL.
+	_, ttl = cachePolicy(ModifiedRequest{
+		Path:   "eth_getBlockByNumber",
+		Params: []json.RawMessage{json.RawMessage(`"0x10"`), json.RawMessage(`false`)},
+	}, 1000)
+	if ttl != 5*time.Minute {
+		t.Fatalf("expected 5m TTL for finalized block, got %v", ttl)
+	}
+
+	// Dynamic tags on clique_getSigners get short 5s TTL.
+	for _, tag := range []string{`"latest"`, `"pending"`, `"safe"`, `"finalized"`} {
+		_, ttl = cachePolicy(ModifiedRequest{
+			Path:   "clique_getSigners",
+			Params: []json.RawMessage{json.RawMessage(tag)},
+		}, 1000)
+		if ttl != 5*time.Second {
+			t.Fatalf("expected 5s TTL for clique_getSigners(%s), got %v", tag, ttl)
+		}
+	}
+
+	// RFC 6455 close reason truncation respects 123-byte limit and UTF-8 rune boundaries.
+	longReason := strings.Repeat("é", 100) // 200 bytes
+	trimmed := truncateCloseReason(longReason, maxWSCloseReasonBytes)
+	if len(trimmed) > maxWSCloseReasonBytes {
+		t.Fatalf("expected len <= %d, got %d", maxWSCloseReasonBytes, len(trimmed))
+	}
+	if len(trimmed) != 122 {
+		t.Fatalf("expected rune-aligned length 122, got %d", len(trimmed))
+	}
+}
+

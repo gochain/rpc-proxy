@@ -13,16 +13,30 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gorilla/websocket"
 	"github.com/treeder/gotils/v2"
 )
 
 const (
-	maxWSMessageBytes = 5 * 1024 * 1024 // 5 MiB per WebSocket message
-	wsWriteTimeout    = 10 * time.Second
-	defaultMaxWSConns = 512
+	maxWSMessageBytes    = 5 * 1024 * 1024 // 5 MiB per WebSocket message
+	maxWSCloseReasonBytes = 123            // RFC 6455: 125-byte control frame payload minus 2-byte status code
+	wsWriteTimeout       = 10 * time.Second
+	defaultMaxWSConns    = 512
 )
+
+// truncateCloseReason trims s to at most maxBytes on a valid UTF-8 rune boundary.
+func truncateCloseReason(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	n := maxBytes
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
+}
 
 var (
 	// DefaultUpgrader specifies the parameters for upgrading an HTTP
@@ -206,10 +220,10 @@ func (w *WebsocketProxy) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 		for {
 			msgType, msg, err := src.ReadMessage()
 			if err != nil {
-				m := websocket.FormatCloseMessage(websocket.CloseNormalClosure, fmt.Sprintf("%v", err))
+				m := websocket.FormatCloseMessage(websocket.CloseNormalClosure, truncateCloseReason(fmt.Sprintf("%v", err), maxWSCloseReasonBytes))
 				if e, ok := err.(*websocket.CloseError); ok {
 					if e.Code != websocket.CloseNoStatusReceived && e.Code != websocket.CloseAbnormalClosure {
-						m = websocket.FormatCloseMessage(e.Code, e.Text)
+						m = websocket.FormatCloseMessage(e.Code, truncateCloseReason(e.Text, maxWSCloseReasonBytes))
 					}
 				}
 				_ = dst.WriteMessage(websocket.CloseMessage, m)
@@ -219,7 +233,7 @@ func (w *WebsocketProxy) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 			if limit && len(msg) > 0 {
 				methods, res, err := parseMessage(msg, ip)
 				if err != nil {
-					_ = src.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, fmt.Sprintf("%v", err)))
+					_ = src.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, truncateCloseReason(fmt.Sprintf("%v", err), maxWSCloseReasonBytes)))
 					errc <- err
 					break
 				}
@@ -232,7 +246,7 @@ func (w *WebsocketProxy) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 						if er, ok := resp.(ErrResponse); ok {
 							errMsg = er.Error.Message
 						}
-						_ = src.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.ClosePolicyViolation, errMsg))
+						_ = src.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.ClosePolicyViolation, truncateCloseReason(errMsg, maxWSCloseReasonBytes)))
 						errc <- errors.New(errMsg)
 						break
 					}

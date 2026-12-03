@@ -111,7 +111,7 @@ func cachePolicy(req ModifiedRequest, latestBlock uint64) (string, time.Duration
 	case "eth_gasPrice", "eth_totalSupply", "eth_syncing":
 		return key, 3 * time.Second
 	case "clique_getSigners", "clique_getVoters":
-		if len(req.Params) == 0 || isLatestParam(req.Params[0]) {
+		if len(req.Params) == 0 || isDynamicBlockTag(req.Params[0]) {
 			return key, 5 * time.Second
 		}
 		return key, 30 * time.Second
@@ -122,7 +122,7 @@ func cachePolicy(req ModifiedRequest, latestBlock uint64) (string, time.Duration
 		if len(req.Params) == 0 || isDynamicBlockTag(req.Params[0]) {
 			return key, 2 * time.Second
 		}
-		if num, ok := parseHexBlockParam(req.Params[0]); ok && latestBlock > 16 && num+16 < latestBlock {
+		if num, ok := parseHexBlockParam(req.Params[0]); ok && latestBlock > 16 && num < latestBlock-16 {
 			return key, 5 * time.Minute
 		}
 		return key, 3 * time.Second
@@ -147,11 +147,6 @@ func buildCacheKey(method string, params []json.RawMessage) string {
 		}
 	}
 	return sb.String()
-}
-
-func isLatestParam(raw json.RawMessage) bool {
-	s := strings.ToLower(strings.Trim(strings.TrimSpace(string(raw)), `"`))
-	return s == "" || s == "null" || s == "latest"
 }
 
 func isDynamicBlockTag(raw json.RawMessage) bool {

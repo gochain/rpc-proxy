@@ -13,6 +13,7 @@ import (
 const (
 	defaultCacheMaxEntries  = 4096
 	defaultCacheMaxBodySize = 64 * 1024 // 64 KiB max per cached JSON-RPC result
+	defaultCacheMaxKeySize  = 4096      // 4 KiB max cache key length
 )
 
 type cacheEntry struct {
@@ -62,7 +63,7 @@ func (c *responseCache) Get(key string) (json.RawMessage, bool) {
 }
 
 func (c *responseCache) Set(key string, result json.RawMessage, ttl time.Duration) {
-	if c == nil || ttl <= 0 || len(result) == 0 || len(result) > defaultCacheMaxBodySize {
+	if c == nil || ttl <= 0 || len(key) == 0 || len(key) > defaultCacheMaxKeySize || len(result) == 0 || len(result) > defaultCacheMaxBodySize {
 		return
 	}
 	// Copy result bytes so caller buffers can be reused safely.

@@ -373,6 +373,9 @@ func (b blockRange) len() uint64 {
 	if b.end < b.start {
 		return 0
 	}
+	if b.end-b.start == ^uint64(0) {
+		return ^uint64(0)
+	}
 	return b.end - b.start + 1
 }
 

@@ -4,8 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"io/ioutil"
+	"io"
 	"math/big"
 	"net"
 	"net/http"
@@ -19,13 +20,45 @@ import (
 	"github.com/treeder/gotils/v2"
 )
 
+const (
+	maxRequestBodyBytes = 5 * 1024 * 1024 // 5 MiB, matches GoChain RPC limit
+)
+
+var errRequestBodyTooLarge = errors.New("request body too large")
+
 type myTransport struct {
 	blockRangeLimit uint64 // 0 means none
+	base            http.RoundTripper
+	cache           *responseCache
 
 	matcher
 	limiters
 
 	latestBlock
+}
+
+func newPooledTransport() *http.Transport {
+	return &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   10 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          256,
+		MaxIdleConnsPerHost:   128,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
+	}
+}
+
+func (t *myTransport) baseTransport() http.RoundTripper {
+	if t.base != nil {
+		return t.base
+	}
+	return http.DefaultTransport
 }
 
 type ModifiedRequest struct {
@@ -47,12 +80,14 @@ func isBatch(msg []byte) bool {
 
 // getIP returns the original IP address from the request, checking special headers before falling back to RemoteAddr.
 func getIP(r *http.Request) string {
-	if ip := r.Header.Get("CF-Connecting-IP"); ip != "" {
+	if ip := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); ip != "" {
 		return ip
 	}
 	if ip := r.Header.Get("X-Forwarded-For"); ip != "" {
-		// Trim off any others: A.B.C.D[,X.X.X.X,Y.Y.Y.Y,]
-		return strings.SplitN(ip, ",", 1)[0]
+		// Trim off any others: A.B.C.D[, X.X.X.X, Y.Y.Y.Y]
+		if first := strings.TrimSpace(strings.SplitN(ip, ",", 2)[0]); first != "" {
+			return first
+		}
 	}
 	if ip, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
 		return ip
@@ -60,20 +95,29 @@ func getIP(r *http.Request) string {
 	return r.RemoteAddr
 }
 
-func parseRequests(r *http.Request) (string, []string, []ModifiedRequest, error) {
+func parseRequests(r *http.Request) (string, []string, []ModifiedRequest, bool, error) {
 	var res []ModifiedRequest
 	var methods []string
+	var batch bool
 	ip := getIP(r)
 	if r.Body != nil {
-		body, err := ioutil.ReadAll(r.Body)
+		body, err := io.ReadAll(io.LimitReader(r.Body, maxRequestBodyBytes+1))
 		r.Body.Close()
-		r.Body = ioutil.NopCloser(bytes.NewBuffer(body)) // must be done, even when err
 		if err != nil {
-			return "", nil, nil, fmt.Errorf("failed to read body: %v", err)
+			r.Body = io.NopCloser(bytes.NewBuffer(body))
+			return "", nil, nil, false, fmt.Errorf("failed to read body: %v", err)
 		}
-		methods, res, err = parseMessage(body, ip)
-		if err != nil {
-			return "", nil, nil, err
+		if len(body) > maxRequestBodyBytes {
+			r.Body = io.NopCloser(bytes.NewReader(nil))
+			return "", nil, nil, false, errRequestBodyTooLarge
+		}
+		r.Body = io.NopCloser(bytes.NewBuffer(body)) // must be done, even when err
+		if len(bytes.TrimSpace(body)) > 0 {
+			batch = isBatch(body)
+			methods, res, err = parseMessage(body, ip)
+			if err != nil {
+				return "", nil, nil, batch, err
+			}
 		}
 	}
 	if len(res) == 0 {
@@ -83,7 +127,7 @@ func parseRequests(r *http.Request) (string, []string, []ModifiedRequest, error)
 			RemoteAddr: ip,
 		})
 	}
-	return ip, methods, res, nil
+	return ip, methods, res, batch, nil
 }
 
 func parseMessage(body []byte, ip string) (methods []string, res []ModifiedRequest, err error) {
@@ -141,7 +185,9 @@ type ErrResponse struct {
 }
 
 func jsonRPCError(id json.RawMessage, jsonCode int, msg string) interface{} {
-
+	if len(bytes.TrimSpace(id)) == 0 {
+		id = json.RawMessage("null")
+	}
 	resp := ErrResponse{
 		Version: "2.0",
 		ID:      id,
@@ -169,14 +215,24 @@ func jsonRPCResponse(httpCode int, v interface{}) (*http.Response, error) {
 	body, err := json.Marshal(v)
 	if err != nil {
 		return &http.Response{
-			Body:       ioutil.NopCloser(strings.NewReader(http.StatusText(httpCode))),
+			Body:       io.NopCloser(strings.NewReader(http.StatusText(httpCode))),
 			StatusCode: httpCode,
+			Header:     make(http.Header),
 		}, fmt.Errorf("failed to serialize JSON: %v", err)
 	}
+	hdr := make(http.Header)
+	hdr.Set("Content-Type", "application/json")
 	return &http.Response{
-		Body:       ioutil.NopCloser(bytes.NewReader(body)),
-		StatusCode: httpCode,
+		Body:          io.NopCloser(bytes.NewReader(body)),
+		StatusCode:    httpCode,
+		ContentLength: int64(len(body)),
+		Header:        hdr,
 	}, nil
+}
+
+type multiReadCloser struct {
+	io.Reader
+	io.Closer
 }
 
 func (t *myTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -185,10 +241,14 @@ func (t *myTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		ctx = gotils.With(ctx, "requestID", reqID)
 	}
 
-	ip, methods, parsedRequests, err := parseRequests(req)
+	ip, methods, parsedRequests, batch, err := parseRequests(req)
 	if err != nil {
+		status := http.StatusBadRequest
+		if errors.Is(err, errRequestBodyTooLarge) {
+			status = http.StatusRequestEntityTooLarge
+		}
 		gotils.L(ctx).Error().Printf("Failed to parse requests: %v", err)
-		resp, err := jsonRPCResponse(http.StatusBadRequest, jsonRPCError(json.RawMessage("1"), jsonRPCInvalidParams, err.Error()))
+		resp, err := jsonRPCResponse(status, jsonRPCError(json.RawMessage("1"), jsonRPCInvalidParams, err.Error()))
 		if err != nil {
 			gotils.L(ctx).Error().Printf("Failed to construct invalid params response: %v", err)
 		}
@@ -206,25 +266,79 @@ func (t *myTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		return resp, nil
 	}
 
-	// gotils.L(ctx).Debug().Print("Forwarding request")
-	req.Host = req.RemoteAddr //workaround for CloudFlare
-	return http.DefaultTransport.RoundTrip(req)
+	// Serve single cacheable JSON-RPC POST requests from in-memory cache when available.
+	var cacheKey string
+	var cacheTTL time.Duration
+	var cacheMethod string
+	if t.cache != nil && !batch && req.Method == http.MethodPost && len(parsedRequests) == 1 {
+		cacheMethod = parsedRequests[0].Path
+		cacheKey, cacheTTL = cachePolicy(parsedRequests[0], t.latestBlock.cachedNum())
+		if cacheKey != "" && cacheTTL > 0 {
+			if cachedResult, ok := t.cache.Get(cacheKey); ok {
+				if payload, err := buildCachedRPCResponse(parsedRequests[0].ID, cachedResult); err == nil {
+					hdr := make(http.Header)
+					hdr.Set("Content-Type", "application/json")
+					hdr.Set("X-Cache", "HIT")
+					return &http.Response{
+						StatusCode:    http.StatusOK,
+						Header:        hdr,
+						Body:          io.NopCloser(bytes.NewReader(payload)),
+						ContentLength: int64(len(payload)),
+					}, nil
+				}
+			}
+			// Request uncompressed JSON from local backend so we can inspect/cache the payload.
+			req.Header.Del("Accept-Encoding")
+		}
+	}
+
+	req.Host = req.RemoteAddr // workaround for CloudFlare
+	backendResp, err := t.baseTransport().RoundTrip(req)
+	if err != nil || backendResp == nil {
+		return backendResp, err
+	}
+
+	if cacheKey != "" && cacheTTL > 0 {
+		backendResp.Header.Set("X-Cache", "MISS")
+		if backendResp.StatusCode == http.StatusOK &&
+			backendResp.Header.Get("Content-Encoding") == "" &&
+			(backendResp.ContentLength < 0 || backendResp.ContentLength <= defaultCacheMaxBodySize) {
+			buf, readErr := io.ReadAll(io.LimitReader(backendResp.Body, defaultCacheMaxBodySize+1))
+			if readErr == nil && len(buf) <= defaultCacheMaxBodySize {
+				backendResp.Body.Close()
+				backendResp.Body = io.NopCloser(bytes.NewReader(buf))
+				if result, ok := extractCacheableResult(cacheMethod, buf); ok {
+					t.cache.Set(cacheKey, result, cacheTTL)
+					if cacheMethod == "eth_blockNumber" {
+						if num, ok := parseHexBlockParam(result); ok {
+							t.latestBlock.observe(num)
+						}
+					}
+				}
+			} else {
+				// Response exceeded cacheable cap or hit read error; stream remainder unchanged.
+				backendResp.Body = &multiReadCloser{
+					Reader: io.MultiReader(bytes.NewReader(buf), backendResp.Body),
+					Closer: backendResp.Body,
+				}
+			}
+		}
+	}
+
+	return backendResp, nil
 }
 
 // block returns a response only if the request should be blocked, otherwise it returns nil if allowed.
 func (t *myTransport) block(ctx context.Context, parsedRequests []ModifiedRequest) (int, interface{}) {
-	var union *blockRange
+	var totalBlocks uint64
 	for _, parsedRequest := range parsedRequests {
 		ctx = gotils.With(ctx, "ip", parsedRequest.RemoteAddr)
 		if allowed, _ := t.AllowVisitor(parsedRequest); !allowed {
 			gotils.L(ctx).Info().Print("Request blocked: Rate limited")
 			return http.StatusTooManyRequests, jsonRPCLimit(parsedRequest.ID)
-		} //else if added {
-		// gotils.L(ctx).Debug().Printf("Added new visitor, ip: %v", parsedRequest.RemoteAddr)
-		// }
+		}
 
 		if !t.MatchAnyRule(parsedRequest.Path) {
-			// gotils.L(ctx).Debug().Print("Request blocked: Method not allowed")
 			return http.StatusMethodNotAllowed, jsonRPCUnauthorized(parsedRequest.ID, parsedRequest.Path)
 		}
 		if t.blockRangeLimit > 0 && parsedRequest.Path == "eth_getLogs" {
@@ -236,19 +350,17 @@ func (t *myTransport) block(ctx context.Context, parsedRequests []ModifiedReques
 				return http.StatusBadRequest, jsonRPCError(parsedRequest.ID, jsonRPCInvalidParams, invalid.Error())
 			}
 			if r != nil {
-				if l := r.len(); l > t.blockRangeLimit {
+				if r.exceeds(t.blockRangeLimit) {
+					l := r.len()
 					gotils.L(ctx).Info().Println("Request blocked: Exceeds block range limit, range:", l, "limit:", t.blockRangeLimit)
 					return http.StatusBadRequest, jsonRPCBlockRangeLimit(parsedRequest.ID, l, t.blockRangeLimit)
 				}
-				if union == nil {
-					union = r
-				} else {
-					union.extend(r)
-					if l := union.len(); l > t.blockRangeLimit {
-						gotils.L(ctx).Info().Println("Request blocked: Exceeds block range limit, range:", l, "limit:", t.blockRangeLimit)
-						return http.StatusBadRequest, jsonRPCBlockRangeLimit(parsedRequest.ID, l, t.blockRangeLimit)
-					}
+				l := r.len()
+				if l > t.blockRangeLimit-totalBlocks {
+					gotils.L(ctx).Info().Println("Request blocked: Batch exceeds block range limit, range:", totalBlocks+l, "limit:", t.blockRangeLimit)
+					return http.StatusBadRequest, jsonRPCBlockRangeLimit(parsedRequest.ID, totalBlocks+l, t.blockRangeLimit)
 				}
+				totalBlocks += l
 			}
 		}
 	}
@@ -258,16 +370,17 @@ func (t *myTransport) block(ctx context.Context, parsedRequests []ModifiedReques
 type blockRange struct{ start, end uint64 }
 
 func (b blockRange) len() uint64 {
+	if b.end < b.start {
+		return 0
+	}
 	return b.end - b.start + 1
 }
 
-func (b *blockRange) extend(b2 *blockRange) {
-	if b2.start < b.start {
-		b.start = b2.start
+func (b blockRange) exceeds(limit uint64) bool {
+	if limit == 0 || b.end < b.start {
+		return false
 	}
-	if b2.end > b.end {
-		b.end = b2.end
-	}
+	return b.end-b.start >= limit
 }
 
 // parseRange returns a block range if one exists, or an error if the request is invalid.
@@ -288,36 +401,22 @@ func (t *myTransport) parseRange(ctx context.Context, request ModifiedRequest) (
 	if fq.BlockHash != nil {
 		return nil, nil, nil
 	}
-	var start, end uint64
-	if fq.FromBlock != nil {
-		switch *fq.FromBlock {
-		case rpc.LatestBlockNumber, rpc.PendingBlockNumber:
-			l, err := t.latestBlock.get(ctx)
-			if err != nil {
-				return nil, nil, err
-			}
-			start = l
-		default:
-			start = uint64(*fq.FromBlock)
+
+	resolveBound := func(bn *rpc.BlockNumber) (uint64, error) {
+		// Per Ethereum JSON-RPC spec, omitted fromBlock/toBlock both default to "latest".
+		if bn == nil || *bn < 0 {
+			return t.latestBlock.get(ctx)
 		}
+		return uint64(*bn), nil
 	}
-	if fq.ToBlock == nil {
-		l, err := t.latestBlock.get(ctx)
-		if err != nil {
-			return nil, nil, err
-		}
-		end = l
-	} else {
-		switch *fq.ToBlock {
-		case rpc.LatestBlockNumber, rpc.PendingBlockNumber:
-			l, err := t.latestBlock.get(ctx)
-			if err != nil {
-				return nil, nil, err
-			}
-			end = l
-		default:
-			end = uint64(*fq.ToBlock)
-		}
+
+	start, err := resolveBound(fq.FromBlock)
+	if err != nil {
+		return nil, nil, err
+	}
+	end, err := resolveBound(fq.ToBlock)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	return &blockRange{start: start, end: end}, nil, nil
@@ -334,6 +433,24 @@ type latestBlock struct {
 	num uint64
 	err error
 	at  *time.Time // When num and err were set.
+}
+
+func (l *latestBlock) cachedNum() uint64 {
+	l.mu.RLock()
+	num := l.num
+	l.mu.RUnlock()
+	return num
+}
+
+func (l *latestBlock) observe(num uint64) {
+	now := time.Now()
+	l.mu.Lock()
+	if num >= l.num {
+		l.num = num
+		l.err = nil
+		l.at = &now
+	}
+	l.mu.Unlock()
 }
 
 func (l *latestBlock) get(ctx context.Context) (uint64, error) {
@@ -361,10 +478,9 @@ func (l *latestBlock) get(ctx context.Context) (uint64, error) {
 	}
 
 	return num, err
-
 }
 
-// update updates (num, err, at). Only one instance may run at a time, and it
+// update updates (num, err, at). Only one instance may run at a time, and its
 // spot is reserved by setting next, which is closed when the operation completes.
 // Returns a chan to wait on if another instance is already running. Otherwise
 // returns num and err if the operation is complete.
@@ -377,23 +493,30 @@ func (l *latestBlock) update() (chan struct{}, uint64, error) {
 	}
 	next := make(chan struct{})
 	l.next = next
+	client := l.client
 	l.mu.Unlock()
 
 	var latest uint64
 	var err error
-	if l.client == nil {
-		l.client, err = goclient.Dial(l.url)
+	if client == nil {
+		client, err = goclient.Dial(l.url)
 	}
 	if err == nil {
+		callCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		var lBig *big.Int
-		lBig, err = l.client.LatestBlockNumber(context.Background())
+		lBig, err = client.LatestBlockNumber(callCtx)
+		cancel()
 		if err == nil {
 			latest = lBig.Uint64()
+		} else {
+			// Reset broken client so the next update re-dials cleanly.
+			client = nil
 		}
 	}
 	now := time.Now()
 
 	l.mu.Lock()
+	l.client = client
 	l.num = latest
 	l.err = err
 	l.at = &now

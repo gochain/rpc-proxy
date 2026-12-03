@@ -10,9 +10,18 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/gorilla/websocket"
 	"github.com/treeder/gotils/v2"
+)
+
+const (
+	maxWSMessageBytes = 5 * 1024 * 1024 // 5 MiB per WebSocket message
+	wsWriteTimeout    = 10 * time.Second
+	defaultMaxWSConns = 512
 )
 
 var (
@@ -27,9 +36,24 @@ var (
 		},
 	}
 
-	// DefaultDialer is a dialer with all fields set to the default zero values.
-	DefaultDialer = websocket.DefaultDialer
+	// DefaultDialer is a dialer with a bounded handshake timeout.
+	DefaultDialer = &websocket.Dialer{
+		Proxy:            http.ProxyFromEnvironment,
+		HandshakeTimeout: 10 * time.Second,
+	}
 )
+
+type safeWSConn struct {
+	*websocket.Conn
+	writeMu sync.Mutex
+}
+
+func (c *safeWSConn) WriteMessage(messageType int, data []byte) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	_ = c.Conn.SetWriteDeadline(time.Now().Add(wsWriteTimeout))
+	return c.Conn.WriteMessage(messageType, data)
+}
 
 // WebsocketProxy is an HTTP Handler that takes an incoming WebSocket
 // connection and proxies it to another server.
@@ -48,9 +72,14 @@ type WebsocketProxy struct {
 	// connection to a WebSocket connection. If nil, DefaultUpgrader is used.
 	Upgrader *websocket.Upgrader
 
-	//  Dialer contains options for connecting to the backend WebSocket server.
-	//  If nil, DefaultDialer is used.
+	// Dialer contains options for connecting to the backend WebSocket server.
+	// If nil, DefaultDialer is used.
 	Dialer *websocket.Dialer
+
+	// MaxConns limits concurrent WebSocket connections (0 uses defaultMaxWSConns).
+	MaxConns int64
+
+	activeConns int64
 
 	Transport *myTransport
 }
@@ -66,7 +95,7 @@ func NewProxy(target *url.URL) *WebsocketProxy {
 		u.RawQuery = r.URL.RawQuery
 		return &u
 	}
-	return &WebsocketProxy{Backend: backend}
+	return &WebsocketProxy{Backend: backend, MaxConns: defaultMaxWSConns}
 }
 
 // ServeHTTP implements the http.Handler that proxies WebSocket connections.
@@ -77,6 +106,17 @@ func (w *WebsocketProxy) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 		http.Error(rw, "internal server error (code: 1)", http.StatusInternalServerError)
 		return
 	}
+
+	maxConns := w.MaxConns
+	if maxConns <= 0 {
+		maxConns = defaultMaxWSConns
+	}
+	if cur := atomic.AddInt64(&w.activeConns, 1); cur > maxConns {
+		atomic.AddInt64(&w.activeConns, -1)
+		http.Error(rw, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
+		return
+	}
+	defer atomic.AddInt64(&w.activeConns, -1)
 
 	backendURL := w.Backend(req)
 	if backendURL == nil {
@@ -106,47 +146,26 @@ func (w *WebsocketProxy) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 		requestHeader.Set("Host", req.Host)
 	}
 
-	// Pass X-Forwarded-For headers too, code below is a part of
-	// httputil.ReverseProxy. See http://en.wikipedia.org/wiki/X-Forwarded-For
-	// for more information
-	// TODO: use RFC7239 http://tools.ietf.org/html/rfc7239
 	if clientIP, _, err := net.SplitHostPort(req.RemoteAddr); err == nil {
-		// If we aren't the first proxy retain prior
-		// X-Forwarded-For information as a comma+space
-		// separated list and fold multiple headers into one.
 		if prior, ok := req.Header["X-Forwarded-For"]; ok {
 			clientIP = strings.Join(prior, ", ") + ", " + clientIP
 		}
 		requestHeader.Set("X-Forwarded-For", clientIP)
 	}
 
-	// Set the originating protocol of the incoming HTTP request. The SSL might
-	// be terminated on our site and because we doing proxy adding this would
-	// be helpful for applications on the backend.
 	requestHeader.Set("X-Forwarded-Proto", "http")
 	if req.TLS != nil {
 		requestHeader.Set("X-Forwarded-Proto", "https")
 	}
 
-	// Enable the director to copy any additional headers it desires for
-	// forwarding to the remote server.
 	if w.Director != nil {
 		w.Director(req, requestHeader)
 	}
 
-	// Connect to the backend URL, also pass the headers we get from the request
-	// together with the Forwarded headers we prepared above.
-	// TODO: support multiplexing on the same backend connection instead of
-	// opening a new TCP connection time for each request. This should be
-	// optional:
-	// http://tools.ietf.org/html/draft-ietf-hybi-websocket-multiplexing-01
-	connBackend, resp, err := dialer.Dial(backendURL.String(), requestHeader)
+	rawBackend, resp, err := dialer.Dial(backendURL.String(), requestHeader)
 	if err != nil {
 		gotils.L(ctx).Error().Printf("websocketproxy:%s", err)
 		if resp != nil {
-			// If the WebSocket handshake fails, ErrBadHandshake is returned
-			// along with a non-nil *http.Response so that callers can handle
-			// redirects, authentication, etcetera.
 			if err := copyResponse(rw, resp); err != nil {
 				gotils.L(ctx).Error().Printf("websocketproxy: couldn't write response after failed remote backend handshake %s", err)
 			}
@@ -155,6 +174,8 @@ func (w *WebsocketProxy) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 		}
 		return
 	}
+	rawBackend.SetReadLimit(maxWSMessageBytes)
+	connBackend := &safeWSConn{Conn: rawBackend}
 	defer connBackend.Close()
 
 	upgrader := w.Upgrader
@@ -162,7 +183,6 @@ func (w *WebsocketProxy) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 		upgrader = DefaultUpgrader
 	}
 
-	// Only pass those headers to the upgrader.
 	upgradeHeader := http.Header{}
 	if hdr := resp.Header.Get("Sec-Websocket-Protocol"); hdr != "" {
 		upgradeHeader.Set("Sec-Websocket-Protocol", hdr)
@@ -171,40 +191,36 @@ func (w *WebsocketProxy) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 		upgradeHeader.Set("Set-Cookie", hdr)
 	}
 
-	// Now upgrade the existing incoming request to a WebSocket connection.
-	// Also pass the header that we gathered from the Dial handshake.
-	connPub, err := upgrader.Upgrade(rw, req, upgradeHeader)
+	rawPub, err := upgrader.Upgrade(rw, req, upgradeHeader)
 	if err != nil {
 		gotils.L(ctx).Error().Printf("websocketproxy: couldn't upgrade %s", err)
 		return
 	}
+	rawPub.SetReadLimit(maxWSMessageBytes)
+	connPub := &safeWSConn{Conn: rawPub}
 	defer connPub.Close()
 
 	errClient := make(chan error, 1)
 	errBackend := make(chan error, 1)
-	replicateWebsocketConn := func(ctx context.Context, ip string, limit bool, dst, src *websocket.Conn, errc chan error) {
+	replicateWebsocketConn := func(ctx context.Context, ip string, limit bool, dst, src *safeWSConn, errc chan error) {
 		for {
 			msgType, msg, err := src.ReadMessage()
 			if err != nil {
-				gotils.L(ctx).Error().Printf("websocketproxy: ReadMessage %s", err)
 				m := websocket.FormatCloseMessage(websocket.CloseNormalClosure, fmt.Sprintf("%v", err))
 				if e, ok := err.(*websocket.CloseError); ok {
 					if e.Code != websocket.CloseNoStatusReceived && e.Code != websocket.CloseAbnormalClosure {
 						m = websocket.FormatCloseMessage(e.Code, e.Text)
 					}
 				}
+				_ = dst.WriteMessage(websocket.CloseMessage, m)
 				errc <- err
-				dst.WriteMessage(websocket.CloseMessage, m)
 				break
 			}
 			if limit && len(msg) > 0 {
 				methods, res, err := parseMessage(msg, ip)
 				if err != nil {
+					_ = src.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, fmt.Sprintf("%v", err)))
 					errc <- err
-					err = src.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, fmt.Sprintf("%v", err)))
-					if err != nil {
-						errc <- err
-					}
 					break
 				}
 				ctx = gotils.With(ctx, "remoteIp", ip)
@@ -212,16 +228,17 @@ func (w *WebsocketProxy) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 				if len(methods) > 0 {
 					_, resp := w.Transport.block(ctx, res)
 					if resp != nil {
-						errc <- errors.New(resp.(ErrResponse).Error.Message)
-						err = src.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.ClosePolicyViolation, resp.(ErrResponse).Error.Message))
-						if err != nil {
-							errc <- err
+						errMsg := "request blocked"
+						if er, ok := resp.(ErrResponse); ok {
+							errMsg = er.Error.Message
 						}
+						_ = src.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.ClosePolicyViolation, errMsg))
+						errc <- errors.New(errMsg)
 						break
 					}
 				}
 			}
-			if len(msg) == 0 { //workaround for empty message and a wrong type
+			if len(msg) == 0 { // workaround for empty message and a wrong type
 				if limit {
 					msgType = websocket.PingMessage
 				} else {
@@ -245,9 +262,8 @@ func (w *WebsocketProxy) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 		message = "websocketproxy: Error when copying from backend to client: %v"
 	case err = <-errBackend:
 		message = "websocketproxy: Error when copying from client to backend: %v"
-
 	}
-	if e, ok := err.(*websocket.CloseError); !ok || e.Code == websocket.CloseAbnormalClosure {
+	if e, ok := err.(*websocket.CloseError); !ok || (e.Code != websocket.CloseNormalClosure && e.Code != websocket.CloseGoingAway) {
 		gotils.L(ctx).Error().Printf("%s %s", message, err)
 	}
 }

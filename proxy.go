@@ -6,30 +6,30 @@ import (
 	"fmt"
 	"html/template"
 	"io"
-	"io/ioutil"
 	"math/big"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
 	"sort"
 	"strconv"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/gochain/gochain/v3/common"
 	"github.com/treeder/gotils/v2"
-	"golang.org/x/time/rate"
 )
 
 type Server struct {
-	target  *url.URL
-	proxy   *httputil.ReverseProxy
-	wsProxy *WebsocketProxy
+	target     *url.URL
+	proxy      *httputil.ReverseProxy
+	wsProxy    *WebsocketProxy
+	httpClient *http.Client
 	myTransport
 	homepage []byte
 }
 
 func (cfg *ConfigData) NewServer() (*Server, error) {
-	url, err := url.Parse(cfg.URL)
+	targetURL, err := url.Parse(cfg.URL)
 	if err != nil {
 		return nil, err
 	}
@@ -37,18 +37,30 @@ func (cfg *ConfigData) NewServer() (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Server{target: url, proxy: httputil.NewSingleHostReverseProxy(url), wsProxy: NewProxy(wsurl)}
+	pooled := newPooledTransport()
+	s := &Server{
+		target:     targetURL,
+		proxy:      httputil.NewSingleHostReverseProxy(targetURL),
+		wsProxy:    NewProxy(wsurl),
+		httpClient: &http.Client{Transport: pooled, Timeout: 30 * time.Second},
+	}
+	s.myTransport.base = pooled
+	if !cfg.NoCache {
+		s.myTransport.cache = newResponseCache(defaultCacheMaxEntries)
+	}
 	s.myTransport.blockRangeLimit = cfg.BlockRangeLimit
 	s.myTransport.url = cfg.URL
 	s.matcher, err = newMatcher(cfg.Allow)
 	if err != nil {
 		return nil, err
 	}
-	s.visitors = make(map[string]*rate.Limiter)
+	s.rpm = cfg.RPM
+	s.visitors = make(map[string]*visitorEntry)
 	s.noLimitIPs = make(map[string]struct{})
 	for _, ip := range cfg.NoLimit {
 		s.noLimitIPs[ip] = struct{}{}
 	}
+	s.startCleanup()
 	s.proxy.Transport = &s.myTransport
 	s.wsProxy.Transport = &s.myTransport
 
@@ -64,7 +76,7 @@ func (cfg *ConfigData) NewServer() (*Server, error) {
 	}
 
 	data := &homePageData{
-		Limit:                requestsPerMinuteLimit,
+		Limit:                s.effectiveRPM(),
 		Methods:              cfg.Allow,
 		ResponseRateLimit:    string(responseRateLimit),
 		ResponseUnauthorized: string(responseUnauthorized),
@@ -306,12 +318,17 @@ func (p *Server) example(method string, params ...interface{}) ([]byte, error) {
 	const contentType = "application/json"
 	req.Header.Set("Content-Type", contentType)
 	req.Header.Set("Accept", contentType)
-	resp, err := http.DefaultClient.Do(req)
+	client := p.httpClient
+	if client == nil {
+		client = http.DefaultClient
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
+	defer resp.Body.Close()
 
-	respBody, err := ioutil.ReadAll(resp.Body)
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxRequestBodyBytes))
 	if err != nil {
 		return nil, err
 	}

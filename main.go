@@ -8,6 +8,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
@@ -28,6 +29,7 @@ type ConfigData struct {
 	RPM             int      `toml:",omitempty"`
 	NoLimit         []string `toml:",omitempty"`
 	BlockRangeLimit uint64   `toml:",omitempty"`
+	NoCache         bool     `toml:",omitempty"`
 }
 
 func main() {
@@ -42,6 +44,7 @@ func main() {
 	var allowedPaths string
 	var noLimitIPs string
 	var blockRangeLimit uint64
+	var noCache bool
 
 	app := cli.NewApp()
 	app.Name = "rpc-proxy"
@@ -92,6 +95,11 @@ func main() {
 			Name:        "blocklimit, b",
 			Usage:       "block range query limit",
 			Destination: &blockRangeLimit,
+		},
+		&cli.BoolFlag{
+			Name:        "nocache",
+			Usage:       "disable in-memory JSON-RPC response caching",
+			Destination: &noCache,
 		},
 	}
 
@@ -149,6 +157,9 @@ func main() {
 			}
 			cfg.BlockRangeLimit = blockRangeLimit
 		}
+		if noCache {
+			cfg.NoCache = true
+		}
 
 		return cfg.run(ctx)
 	}
@@ -204,5 +215,11 @@ func (cfg *ConfigData) run(ctx context.Context) error {
 	})
 	r.HandleFunc("/*", server.RPCProxy)
 	r.HandleFunc("/ws", server.WSProxy)
-	return http.ListenAndServe(":"+cfg.Port, r)
+	httpSrv := &http.Server{
+		Addr:              ":" + cfg.Port,
+		Handler:           r,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+	return httpSrv.ListenAndServe()
 }
